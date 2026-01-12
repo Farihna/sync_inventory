@@ -2,83 +2,95 @@ import requests
 from datetime import datetime
 from database import Database
 from config import Config
+import time
 
 class SyncService:
     def __init__(self):
         self.db = Database()
-        self.remote_url = Config.REMOTE_VPS_URL
+        self.remote_urls = Config.get_remote_vps_list()
     
-    def sync_to_remote(self):
+    def sync_to_remote(self, instant=False):
         """
-        Kirim data yang belum sync ke VPS remote
+        Kirim data yang belum sync ke SEMUA VPS remote
+        
+        Args:
+            instant (bool): True jika dipanggil dari instant trigger
         """
-        # Ambil data yang belum di-sync
+
+        if not self.remote_urls or len(self.remote_urls) == 0:
+            if not instant:
+                print("⚠️  No remote VPS configured, skipping sync")
+            return True
+    
         unsynced = self.db.get_unsynced_barang()
         
         if not unsynced:
-            print("✅ No data to sync (all data already synced)")
+            if not instant:  # Hanya print kalau bukan instant sync
+                print("✅ No data to sync (all synced)")
             return True
         
-        print(f"\n📤 Syncing {len(unsynced)} items to remote VPS...")
-        print(f"🌐 Remote URL: {self.remote_url}")
+        sync_type = "⚡ INSTANT" if instant else "⏰ SCHEDULED"
+        print(f"\n{sync_type} SYNC - {datetime.now().strftime('%H:%M:%S')}")
+        print(f"📤 Syncing {len(unsynced)} items to {len(self.remote_urls)} remote VPS...")
         
-        success_count = 0
-        failed_count = 0
+        if not self.remote_urls:
+            print("⚠️  No remote VPS configured!")
+            return False
+        
+        total_success = 0
+        total_failed = 0
         
         for item in unsynced:
-            try:
-                # Siapkan data untuk dikirim
-                payload = {
-                    'id': item['id'],
-                    'nama': item['nama'],
-                    'stok': item['stok'],
-                    'updated_at': item['updated_at']
-                }
-                
-                print(f"  📦 Syncing: {item['nama']} (ID: {item['id']})")
-                
-                # Kirim POST request ke VPS remote
-                response = requests.post(
-                    f"{self.remote_url}/api/sync/receive",
-                    json=payload,
-                    timeout=5
-                )
-                
-                if response.status_code == 200:
-                    # Tandai sebagai sudah sync
-                    self.db.mark_synced(item['id'])
-                    print(f"  ✅ Synced: {item['nama']}")
-                    success_count += 1
-                else:
-                    print(f"  ⚠️  Failed to sync {item['nama']}: HTTP {response.status_code}")
-                    print(f"     Response: {response.text}")
-                    failed_count += 1
+            item_synced_to_all = True
+            
+            for remote_url in self.remote_urls:
+                try:
+                    payload = {
+                        'id': item['id'],
+                        'nama': item['nama'],
+                        'stok': item['stok'],
+                        'updated_at': item['updated_at']
+                    }
                     
-            except requests.exceptions.ConnectionError:
-                print(f"  ❌ Connection error: Cannot reach remote VPS")
-                print(f"     Make sure {self.remote_url} is accessible")
-                failed_count += 1
-                
-            except requests.exceptions.Timeout:
-                print(f"  ❌ Timeout: Remote VPS took too long to respond")
-                failed_count += 1
-                
-            except Exception as e:
-                print(f"  ❌ Error syncing {item['nama']}: {e}")
-                failed_count += 1
+                    if instant:
+                        print(f"  ⚡ Syncing: {item['nama']} → {remote_url}")
+                    
+                    response = requests.post(
+                        f"{remote_url}/api/sync/receive",
+                        json=payload,
+                        timeout=3  # Lebih cepat untuk instant sync
+                    )
+                    
+                    if response.status_code == 200:
+                        print(f"  ✅ Synced to {remote_url}")
+                    else:
+                        print(f"  ⚠️  Failed: HTTP {response.status_code}")
+                        item_synced_to_all = False
+                        
+                except requests.exceptions.ConnectionError:
+                    print(f"  ❌ Cannot reach {remote_url}")
+                    item_synced_to_all = False
+                    
+                except requests.exceptions.Timeout:
+                    print(f"  ❌ Timeout: {remote_url}")
+                    item_synced_to_all = False
+                    
+                except Exception as e:
+                    print(f"  ❌ Error: {e}")
+                    item_synced_to_all = False
+            
+            # Hanya mark synced kalau berhasil ke SEMUA remote VPS
+            if item_synced_to_all:
+                self.db.mark_synced(item['id'])
+                total_success += 1
+            else:
+                total_failed += 1
         
-        # Summary
-        print(f"\n📊 Sync Summary:")
-        print(f"   ✅ Success: {success_count}")
-        print(f"   ❌ Failed:  {failed_count}")
-        print(f"   📦 Total:   {len(unsynced)}")
-        
-        return failed_count == 0
+        print(f"\n📊 Summary: ✅ {total_success} | ❌ {total_failed}")
+        return total_failed == 0
     
     def receive_from_remote(self, data):
-        """
-        Terima data dari VPS remote (dipanggil dari API endpoint)
-        """
+        """Terima data dari VPS remote"""
         try:
             barang_id = data.get('id')
             nama = data.get('nama')
@@ -87,7 +99,6 @@ class SyncService:
             if not all([barang_id, nama, stok is not None]):
                 return False, "Missing required fields"
             
-            # Simpan/update data
             success = self.db.upsert_barang(barang_id, nama, stok)
             
             if success:
@@ -96,17 +107,5 @@ class SyncService:
                 return False, "Failed to save data"
                 
         except Exception as e:
-            print(f"❌ Error receiving from remote: {e}")
+            print(f"❌ Error receiving: {e}")
             return False, str(e)
-
-# Test sync service
-if __name__ == "__main__":
-    print("=== Testing Sync Service ===\n")
-    
-    sync = SyncService()
-    
-    # Test sync to remote
-    print("Testing sync_to_remote()...")
-    sync.sync_to_remote()
-    
-    print("\n✅ Sync service test completed!")

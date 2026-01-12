@@ -5,21 +5,39 @@ from config import Config
 from sync_service import SyncService
 from apscheduler.schedulers.background import BackgroundScheduler
 import atexit
+import threading
 
 app = Flask(__name__)
 app.config.from_object(Config)
-CORS(app)  # Enable CORS untuk terima request dari VPS lain
+CORS(app)
 
 db = Database()
 sync_service = SyncService()
 
-# ========== SCHEDULER UNTUK AUTO-SYNC ==========
-def scheduled_sync():
-    """Function yang dijalankan scheduler setiap interval"""
-    print("\n⏰ Running scheduled sync...")
-    sync_service.sync_to_remote()
+# ========== INSTANT SYNC HELPER ==========
 
-# Setup scheduler
+def trigger_instant_sync():
+    """
+    Trigger instant sync di background thread
+    Dipanggil setiap kali ada Create/Update/Delete
+    """
+    def run_sync():
+        try:
+            sync_service.sync_to_remote(instant=True)
+        except Exception as e:
+            print(f"❌ Instant sync error: {e}")
+    
+    # Jalankan di thread terpisah supaya tidak blocking
+    thread = threading.Thread(target=run_sync)
+    thread.daemon = True
+    thread.start()
+
+# ========== BACKUP SCHEDULER ==========
+
+def scheduled_sync():
+    """Backup sync kalau instant sync gagal"""
+    sync_service.sync_to_remote(instant=False)
+
 scheduler = BackgroundScheduler()
 scheduler.add_job(
     func=scheduled_sync,
@@ -27,17 +45,16 @@ scheduler.add_job(
     seconds=Config.SYNC_INTERVAL
 )
 scheduler.start()
-
-# Shutdown scheduler saat app ditutup
 atexit.register(lambda: scheduler.shutdown())
 
-# ========== WEB ROUTES (untuk UI) ==========
+# ========== WEB ROUTES ==========
 
 @app.route('/')
 def index():
-    """Halaman utama - tampilkan semua barang"""
+    """Halaman utama"""
     items = db.get_all_barang()
-    return render_template('index.html', items=items)
+    remote_count = len(Config.get_remote_vps_list())
+    return render_template('index.html', items=items, remote_count=remote_count)
 
 @app.route('/add', methods=['POST'])
 def add():
@@ -46,12 +63,16 @@ def add():
     stok = request.form.get('stok')
     if nama and stok:
         db.add_barang(nama, int(stok))
+        # ⚡ INSTANT SYNC
+        trigger_instant_sync()
     return redirect(url_for('index'))
 
 @app.route('/delete/<int:item_id>')
 def delete(item_id):
     """Hapus barang"""
     db.delete_barang(item_id)
+    # ⚡ INSTANT SYNC
+    trigger_instant_sync()
     return redirect(url_for('index'))
 
 @app.route('/update/<int:item_id>', methods=['POST'])
@@ -61,13 +82,15 @@ def update(item_id):
     stok = request.form.get('stok')
     if nama and stok:
         db.update_barang(item_id, nama, int(stok))
+        # ⚡ INSTANT SYNC
+        trigger_instant_sync()
     return redirect(url_for('index'))
 
-# ========== API ENDPOINTS (untuk Sync) ==========
+# ========== API ENDPOINTS ==========
 
 @app.route('/api/barang', methods=['GET'])
 def api_get_barang():
-    """API: Get all barang (JSON)"""
+    """API: Get all barang"""
     items = db.get_all_barang()
     return jsonify({
         'success': True,
@@ -76,15 +99,7 @@ def api_get_barang():
 
 @app.route('/api/sync/receive', methods=['POST'])
 def api_receive_sync():
-    """
-    API: Terima data sync dari VPS remote
-    Expected JSON: {
-        'id': int,
-        'nama': str,
-        'stok': int,
-        'updated_at': str (optional)
-    }
-    """
+    """API: Terima data sync dari VPS remote"""
     try:
         data = request.get_json()
         
@@ -104,7 +119,6 @@ def api_receive_sync():
                 'message': 'Missing required fields: id, nama, stok'
             }), 400
         
-        # Simpan/update data dari remote
         success = db.upsert_barang(barang_id, nama, stok)
         
         if success:
@@ -129,7 +143,7 @@ def api_receive_sync():
 def api_manual_sync():
     """API: Trigger manual sync"""
     try:
-        sync_service.sync_to_remote()
+        trigger_instant_sync()
         return jsonify({
             'success': True,
             'message': 'Manual sync triggered'
@@ -144,20 +158,28 @@ def api_manual_sync():
 def api_sync_status():
     """API: Get sync status"""
     unsynced = db.get_unsynced_barang()
+    remote_urls = Config.get_remote_vps_list()
     return jsonify({
         'success': True,
         'unsynced_count': len(unsynced),
-        'unsynced_items': unsynced
+        'unsynced_items': unsynced,
+        'remote_vps_count': len(remote_urls),
+        'remote_vps_urls': remote_urls
     })
 
 # ========== RUN APP ==========
 
 if __name__ == '__main__':
-    print("=" * 50)
+    remote_count = len(Config.get_remote_vps_list())
+    
+    print("=" * 60)
     print("🚀 Starting Inventory Sync Application")
     print(f"📍 Server: http://0.0.0.0:{Config.PORT}")
-    print(f"🔄 Auto-sync interval: {Config.SYNC_INTERVAL} seconds")
-    print(f"🌐 Remote VPS: {Config.REMOTE_VPS_URL}")
-    print("=" * 50)
+    print(f"⚡ Instant sync: ENABLED")
+    print(f"🔄 Backup sync: Every {Config.SYNC_INTERVAL} seconds")
+    print(f"🌐 Remote VPS: {remote_count} configured")
+    for i, url in enumerate(Config.get_remote_vps_list(), 1):
+        print(f"   {i}. {url}")
+    print("=" * 60)
     
     app.run(host='0.0.0.0', port=Config.PORT, debug=Config.DEBUG)
